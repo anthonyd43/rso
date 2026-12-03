@@ -86,8 +86,8 @@ rso/
 
 As built in unit 0:
 
-- `rso-input` and `rso-lmu` do not exist yet. They arrive with units 1 and 5.
-- `rso-app` does not depend on `rso-core` yet, because nothing in it uses the core types. The dependency returns in unit 1.
+- `rso-lmu` does not exist yet. It arrives with unit 5.
+- `rso-app` does not depend on `rso-core` or `rso-input` yet, because nothing in it uses them. Both dependencies arrive in unit 3.
 - The npm package sits at the repo root, not inside `ui/`, so `npm run app` works from the root and the Tauri CLI finds `crates/rso-app/tauri.conf.json` on its own.
 - The app identifier is `app.rso.desktop`. Change it before the first public installer if a real domain exists by then; it decides where Windows stores the app's data.
 - The app icon in `crates/rso-app/icons/` is a placeholder generated from `crates/rso-app/app-icon.png`, not from the Figma file.
@@ -112,7 +112,19 @@ pub struct InputSample {
 }
 
 pub struct DeviceId(String);            // DirectInput instance GUID
-pub struct AxisRef { pub device: DeviceId, pub axis: u8 }
+/// One of the eight axis slots DirectInput reports. An enum, so a bad axis number cannot exist.
+pub enum Axis { X, Y, Z, Rx, Ry, Rz, Slider0, Slider1 }
+pub struct AxisRef { pub device: DeviceId, pub axis: Axis }
+
+// Raw readings, before bindings turn them into pedals and steering.
+pub struct AxisInfo { pub axis: Axis, pub name: String, pub min: i32, pub max: i32 }
+pub struct DeviceInfo { pub id: DeviceId, pub name: String, pub axes: Vec<AxisInfo> }
+pub struct AxisValue { pub axis: Axis, pub raw: i32 }
+/// A failed read is Unavailable, never zeros, so it cannot be mistaken for a released pedal.
+pub enum Reading { Live(Vec<AxisValue>), Unavailable { detail: String } }
+pub struct DeviceSnapshot { pub device: DeviceId, pub reading: Reading }
+pub struct RawSnapshot { pub devices: Vec<DeviceSnapshot> }
+
 pub struct AxisBinding {
     pub source: AxisRef,
     pub raw_min: i32,
@@ -224,7 +236,7 @@ The TypeScript types for both lists are generated from the Rust types, so the tw
 
 ## 8. Safety rules
 
-These are invariants. A CI check fails the build if the banned calls appear in the code.
+These are invariants. `npm run check:safety` (`scripts/check-safety.mjs`) scans `crates/` and `ui/` and fails if a banned call is named in the code. There is no CI yet; run it before each commit and wire it into CI when CI exists.
 
 1. Never open, read, write or inject into the game process. Banned: `OpenProcess`, `ReadProcessMemory`, `WriteProcessMemory`, `CreateRemoteThread`, DLL injection.
 2. Never hook. Banned: `SetWindowsHookEx`, graphics API hooks, drawing inside the game's swap chain.
@@ -250,6 +262,38 @@ Each unit ends in something that can be checked before the next starts. The two 
 | 6 | Packaging | Installer and start-with-Windows option. |
 
 Unit 0 was done on 2026-12-02: `npm run app` opens the RSO window and the UI shows the version it read from the Rust core. Toolchain: Node.js 26.14, Rust 1.100.1 (MSVC), Visual Studio 2022 Build Tools 17.14 with the C++ workload, Tauri 2.13.
+
+`rso-input` has the DirectInput backend, and the probe runs with:
+
+```
+cargo run -p rso-input --bin input-probe -- --seconds 60
+```
+
+It lists each controller with its axes, samples every 10 ms, and ends with a summary grouped by the title of the foreground window: samples, failed reads, and the lowest and highest value of each axis.
+**Unit 1 was done on 2026-12-02.** Results on the owner's Fanatec base:
+
+| Run | Foreground window | Samples | Failed reads | Axes |
+|---|---|---|---|---|
+| No game running | Claude | 4,000 | 0 | Wheel, accelerator, brake, clutch all moved over 0..65535 |
+| LMU running and focused | Le Mans Ultimate v1.4200 | 5,996 | 0 | Same axes, all moved over 0..65535 |
+
+Both ran at 100 samples per second. So background reads work while LMU has focus and holds the wheel. This was the riskiest fact behind the local-input decision.
+
+What the runs showed:
+
+- The base appears as two controllers, both named "FANATEC Wheel". Only the first one moves. Its id ends `-8001-444553540000`; the second ends `-8002-...` and never changed. Tell them apart by id, never by name.
+- Axes on the live controller, all with range 0..65535: X is the wheel, Y is the accelerator, Rz is the brake, Slider1 is the clutch, Slider0 is "Combined Pedals". Rx and Ry never moved.
+- The pedals are plugged into the base, so they are axes on the wheel's controller, not a separate device.
+- Every axis reads 32767, the midpoint, until the base sends its first report, and it sends none while nothing moves. A two-second hands-off run read 32767 on every axis. Unit 3 must treat a controller as "no data yet" until a reading differs from that, or the overlay would show half throttle and half brake at startup.
+- Released pedals seem to read 65535 and pressed ones 0 (inferred from the last line of the live view, not confirmed). `AxisBinding.invert` and press-to-assign cover either direction.
+
+What unit 1 settled or added to the design:
+
+- The backend owns a hidden top-level window, because DirectInput needs one for its cooperative level. It answers that window's messages on every `poll`, so the thread that owns the backend must keep polling.
+- The backend holds COM pointers and a window tied to its thread. Create it and poll it on one thread.
+- It reads each axis's range from the device and never sets one. Calibration lives in `AxisBinding`.
+- Devices are listed once, when the backend opens. Noticing a wheel plugged in later is unit 3 work.
+- Not yet run against hardware: the reacquire path after the device is lost.
 
 Until unit 5, overlays show whenever a preset is active, and gear and speed are hidden.
 

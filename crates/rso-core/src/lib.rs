@@ -1,5 +1,11 @@
 //! Pure domain types for RSO. No I/O and no Win32 in this crate.
 
+pub mod input;
+
+pub use input::{
+    Axis, AxisInfo, AxisValue, DeviceId, DeviceInfo, DeviceSnapshot, RawSnapshot, Reading,
+};
+
 /// A pedal position from 0.0 (released) to 1.0 (fully pressed).
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
 pub struct Unit(f32);

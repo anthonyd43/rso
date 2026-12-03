@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/rso-core", "crates/rso-app"]
+members = ["crates/rso-core", "crates/rso-input", "crates/rso-app"]
 
 [workspace.package]
 version = "0.1.0"

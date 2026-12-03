@@ -1,0 +1,6 @@
+[package]
+name = "rso-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

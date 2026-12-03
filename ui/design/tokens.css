@@ -1,0 +1,41 @@
+/* Mirrors the "RSO Tokens" variable collection in the Figma file. */
+:root {
+  --bg-app: #0b0d10;
+  --bg-titlebar: #07080a;
+  --bg-surface: #14171c;
+  --bg-raised: #1c2027;
+  --border-subtle: #262b34;
+  --border-strong: #3a414d;
+  --text-primary: #f2f4f7;
+  --text-secondary: #a3abb8;
+  --text-muted: #6b7483;
+  --text-accent: #ffd21f;
+  --accent-default: #ffd21f;
+  --status-success: #2ee06b;
+  --status-warning: #ffb020;
+
+  --space-8: 8px;
+  --space-12: 12px;
+  --space-16: 16px;
+  --space-24: 24px;
+  --radius-12: 12px;
+
+  --font-ui: "Barlow", "Segoe UI", system-ui, sans-serif;
+  --font-condensed: "Barlow Condensed", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", Consolas, monospace;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--bg-app);
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: 14px;
+  line-height: 20px;
+}

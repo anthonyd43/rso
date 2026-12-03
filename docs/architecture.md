@@ -1,0 +1,287 @@
+# RSO architecture sketch
+
+Status: accepted on 2026-12-02. The owner chose Shape B (Tauri, Rust, React) in section 3. Nothing is built yet.
+
+Design source: Figma file "RSO (Racing Sim Overlays)", key `MK2eTWBVfA2tU1w6puv8yp`.
+
+## 1. What we are building
+
+RSO is a Windows app that draws overlays on top of a racing sim. The first game is Le Mans Ultimate (LMU). The first overlay is Input Telemetry.
+
+Constraints from the owner:
+
+- Windows only. LMU first, other sims later.
+- Must not be flaggable as a cheat.
+- Input Telemetry reads the wheel and pedals **locally from the devices**, not from game telemetry. (Owner decision, 2026-12-02.)
+- Keep the app simple: game select, setup instructions, monitor setup, home with presets, preset wizard, on-screen edit mode.
+
+## 2. Systems the app touches
+
+| System | How RSO uses it | Confidence |
+|---|---|---|
+| Wheel and pedals (HID game controllers) | DirectInput, cooperative level `NONEXCLUSIVE \| BACKGROUND`, polled. The game keeps using the devices at the same time. | Documented by Microsoft. Not yet tested on the owner's Fanatec hardware (section 2.1). |
+| `Windows.Gaming.Input` | Not used. It only delivers input to the focused app, and the game has focus. | Documented by Microsoft. |
+| GameInput (GDK) | Not used. It can read in the background but adds a GDK dependency. | Documented. Kept as a fallback. |
+| LMU built-in shared memory (`LMU_Data`) | Read-only, for gear, speed and "is the driver on track". Later for Relatives, Standings, Delta and Track Map. Needs `Settings → Gameplay → Enable Plugins` and a game restart. | Mapping name, setting and rates (100 Hz telemetry, 5 Hz scoring) come from three third-party projects. **The struct layout is not verified.** The one source read in detail (the `kerb` crate) uses the legacy rFactor 2 plugin mappings instead. |
+| LMU REST API (`localhost:6397`) | Not needed for Input Telemetry. Other tools use it for standings details. | Third-party sources only. |
+| Windows monitors | Enumerate displays with name, resolution, refresh rate and position. | Standard Win32. |
+| Overlay window | A separate top-level window: transparent, always on top, not focusable, click-through while locked. LMU must run Borderless or Windowed. | Display-mode requirement documented by TinyPedal. |
+| Easy Anti-Cheat | RSO never touches the game process. See section 8. | No official statement found on overlays. Existing tools use the same approach. |
+| Config on disk | One JSON file under `%APPDATA%\RSO`. | Our own. |
+
+### 2.1 The owner's hardware: Fanatec
+
+The owner races on a Fanatec wheel and pedals. This does not change the DirectInput approach. With the Fanatec PC driver installed and the base in PC mode, the base is a normal Windows game controller, which is what DirectInput reads and what LMU itself uses.
+
+What it does affect:
+
+- **One device or two.** Pedals plugged into the wheel base (RJ12) show up as axes on the base. Pedals plugged in by USB show up as their own controller. Fanatec warns never to connect both at once. A binding stores device plus axis, so press-to-assign covers either setup.
+- **Base mode.** The base must be in PC mode. Its compatibility mode presents a different device identity, so a binding made in one mode may not match in the other.
+- **Steering angle in degrees.** DirectInput reports wheel position as a fraction of full rotation. The rotation range is the base's own setting, which DirectInput does not report. `steering_range_deg` is therefore entered by the user on the Controls screen. Reading it from LMU at unit 5 is a possible later convenience, not yet verified.
+- **Force feedback.** The game drives force feedback. RSO only reads. It never sends effects and never changes a device setting (safety rule 4).
+
+Not yet known and settled by the unit 1 probe: which axis numbers the owner's base and pedals use, and whether background reads work while LMU has the wheel acquired for force feedback.
+
+## 3. Two shapes considered
+
+### Shape A: one native process (C#, .NET, WPF)
+
+Everything runs in one process and one language. Overlays are small transparent WPF windows drawn with SkiaSharp. Input is read through a DirectInput wrapper. HyperTrace, an existing LMU overlay, is built this way.
+
+- For: no process or language boundary, so no messages to design and nothing to keep in sync. Lowest input-to-pixel latency. Only the .NET SDK to install.
+- Against: the Figma design has to be rebuilt by hand in XAML. Every new overlay is hand-written drawing code. Table-style overlays (Relatives, Standings) are slow to build this way.
+
+### Shape B: Rust core with web views (Tauri 2, React, TypeScript)
+
+A Rust core owns devices, game data, config and windows. The UI is web: one app window for the screens and one transparent "stage" window that covers the main monitor and hosts every overlay.
+
+- For: the Figma design maps directly to HTML and CSS. New overlays are web components. Relatives and Standings are tables, which the web does well. The stage window gives the edit-mode toolbar and snap guides from the design a surface to live on.
+- Against: two languages and a message boundary between them. One extra frame of latency is likely. Heavier developer setup (Rust, MSVC build tools, Node). Transparent click-through web views have known quirks.
+
+### Pick: Shape B (accepted by the owner, 2026-12-02)
+
+Shape A is structurally simpler. Shape B is chosen because the product is a growing library of overlays built from a Figma design, and that is where B saves the most work.
+
+B's cost is the boundary, so the boundary gets one rule that keeps state from splitting: **the Rust core owns all state. Web views render what they are sent and send back intents. They never persist anything.**
+
+If the stage window measurably hurts game frame time (checked in milestone 2), the fallback is to shrink the stage to the overlays' bounding box while locked. If web view overlays prove unworkable, Shape A remains the alternative; `rso-core` below would be the only part reused in spirit.
+
+## 4. Modules
+
+```
+rso/
+  crates/
+    rso-core/        Pure domain types and logic. No I/O, no Win32. Fully unit-testable.
+    rso-input/       DirectInput backend: enumerate devices, poll raw axes.
+    rso-lmu/         LMU shared-memory reader: link state, car state.
+    rso-app/         Tauri binary: config store, window manager, command and event wiring.
+  ui/
+    app/             Screens: game select, setup, monitors, home, preset wizard.
+    stage/           Overlay host: locked mode and edit mode.
+    overlays/        One folder per overlay. input-telemetry/ first.
+    design/          Tokens and shared components generated from the Figma file.
+  docs/
+  package.json, vite.config.ts, tsconfig.json    One npm package at the repo root; Vite's root is ui/.
+```
+
+As built in unit 0:
+
+- `rso-input` and `rso-lmu` do not exist yet. They arrive with units 1 and 5.
+- `rso-app` does not depend on `rso-core` yet, because nothing in it uses the core types. The dependency returns in unit 1.
+- The npm package sits at the repo root, not inside `ui/`, so `npm run app` works from the root and the Tauri CLI finds `crates/rso-app/tauri.conf.json` on its own.
+- The app identifier is `app.rso.desktop`. Change it before the first public installer if a real domain exists by then; it decides where Windows stores the app's data.
+- The app icon in `crates/rso-app/icons/` is a placeholder generated from `crates/rso-app/app-icon.png`, not from the Figma file.
+- Barlow, Barlow Condensed and JetBrains Mono are not bundled yet, so the window falls back to Segoe UI and Consolas. Bundle them in unit 4.
+
+Dependency direction: `rso-input` and `rso-lmu` depend on `rso-core`. `rso-app` depends on all three. Nothing depends on `rso-app`. The UI depends only on the generated command and event types.
+
+## 5. Core types (`rso-core`)
+
+```rust
+/// 0.0..=1.0, clamped at construction.
+pub struct Unit(f32);
+/// -1.0 (full left) ..= 1.0 (full right), clamped at construction.
+pub struct Steer(f32);
+
+pub struct InputSample {
+    pub at_micros: u64,
+    pub throttle: Unit,
+    pub brake: Unit,
+    pub clutch: Unit,
+    pub steering: Steer,
+}
+
+pub struct DeviceId(String);            // DirectInput instance GUID
+pub struct AxisRef { pub device: DeviceId, pub axis: u8 }
+pub struct AxisBinding {
+    pub source: AxisRef,
+    pub raw_min: i32,
+    pub raw_max: i32,
+    pub invert: bool,
+    pub deadzone: Unit,
+}
+pub enum Control { Throttle, Brake, Clutch, Steering }
+pub struct ControlBindings {
+    pub throttle: Option<AxisBinding>,
+    pub brake: Option<AxisBinding>,
+    pub clutch: Option<AxisBinding>,
+    pub steering: Option<AxisBinding>,
+    pub steering_range_deg: u16,
+}
+
+pub enum GameId { Lmu }
+pub enum GameLink { NotRunning, WaitingForData, Connected { on_track: bool } }
+pub enum Gear { Reverse, Neutral, Forward(u8) }
+pub struct CarState { pub gear: Gear, pub speed_mps: f32 }
+
+pub struct MonitorId(String);
+pub struct Monitor {
+    pub id: MonitorId,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u32,
+    pub is_windows_primary: bool,
+}
+
+pub enum OverlayKind { InputTelemetry }  // Relatives, Standings, Delta, TrackMap later
+/// Position is the overlay's center as a fraction of the monitor, so a preset
+/// survives a resolution change. The wizard shows pixels derived from it.
+pub struct Placement { pub x: f32, pub y: f32, pub scale: f32, pub opacity: Unit }
+pub struct OverlayInstance { pub kind: OverlayKind, pub placement: Placement }
+
+pub struct PresetId(String);
+pub struct Preset { pub id: PresetId, pub name: String, pub overlays: Vec<OverlayInstance> }
+
+pub struct Config {
+    pub version: u32,
+    pub game: Option<GameId>,
+    pub setup_dismissed: BTreeSet<GameId>,
+    pub main_monitor: Option<MonitorId>,
+    pub bindings: ControlBindings,
+    pub presets: Vec<Preset>,
+    pub active_preset: Option<PresetId>,
+}
+```
+
+Key signatures:
+
+```rust
+// rso-core: pure
+pub fn resolve(bindings: &ControlBindings, raw: &RawSnapshot) -> InputSample;
+pub fn detect_moved_axis(before: &RawSnapshot, after: &RawSnapshot) -> Option<AxisRef>;
+
+// rso-input
+pub trait InputBackend {
+    fn devices(&self) -> Vec<DeviceInfo>;
+    fn poll(&mut self) -> RawSnapshot;
+}
+
+// rso-lmu
+pub trait GameSource {
+    fn link(&self) -> GameLink;
+    fn car(&self) -> Option<CarState>;
+}
+```
+
+`InputBackend` and `GameSource` each get a fake implementation, so the UI and overlays can be built and tested without a wheel or the game.
+
+## 6. The boundary between core and UI
+
+Intents (UI to core):
+
+```
+select_game(game)            dismiss_setup(game)
+set_main_monitor(id)         identify_monitors()
+start_axis_capture(control)  cancel_axis_capture()
+save_preset(preset)          delete_preset(id)        set_active_preset(id | null)
+open_overlay(kind)           close_overlay(kind)
+enter_edit_mode()            exit_edit_mode()         set_placement(kind, placement)
+```
+
+Streams (core to UI):
+
+```
+config    full Config snapshot, sent on every change
+monitors  Monitor[], sent on change
+devices   DeviceInfo[], sent on change
+inputs    InputSample[] batch, about 60 times a second
+game      { link: GameLink, car: CarState | null }, on change
+```
+
+The TypeScript types for both lists are generated from the Rust types, so the two sides cannot drift.
+
+## 7. Who owns what
+
+| State | Owner | Everyone else |
+|---|---|---|
+| Selected game, dismissed setup, main monitor, bindings, presets, active preset | Config store in `rso-app`, persisted to one JSON file | Reads the `config` stream. Changes it only by sending an intent. |
+| Live pedal and wheel values | Input thread in `rso-app`, using `rso-input` | Reads the `inputs` stream. |
+| Game link and car state | `rso-lmu` reader | Reads the `game` stream. |
+| Trace history shown in the overlay | The Input Telemetry overlay itself, a ring buffer of the last few seconds | Nobody. It is view state and is never saved. |
+| Overlay position during a drag | The preset in the config store. The stage sends `set_placement` as the drag moves. | Wizard fields and the preview read it from `config`. |
+| Stage window mode (locked or edit) | Window manager in `rso-app` | The stage reads its mode and draws handles and toolbar only in edit mode. |
+
+## 8. Safety rules
+
+These are invariants. A CI check fails the build if the banned calls appear in the code.
+
+1. Never open, read, write or inject into the game process. Banned: `OpenProcess`, `ReadProcessMemory`, `WriteProcessMemory`, `CreateRemoteThread`, DLL injection.
+2. Never hook. Banned: `SetWindowsHookEx`, graphics API hooks, drawing inside the game's swap chain.
+3. Never send input. Banned: `SendInput`, `keybd_event`, `mouse_event`, virtual controllers.
+4. Devices are opened non-exclusive and read-only. RSO never sends force feedback and never changes a device setting.
+5. Game data comes only from what the game publishes: its shared memory opened read-only, and its local REST API.
+6. Overlays are drawn in RSO's own window.
+
+Reading the devices locally strengthens this: Input Telemetry needs nothing from the game at all.
+
+## 9. Build order
+
+Each unit ends in something that can be checked before the next starts. The two riskiest facts are proven first.
+
+| # | Unit | Done when |
+|---|---|---|
+| 0 | Toolchain and scaffold | A blank Tauri app starts from the repo. |
+| 1 | Input probe | A console tool lists the wheel and pedals and prints live axis values **while LMU has focus**. |
+| 2 | Stage probe | A static Input Telemetry overlay shows over Borderless LMU, clicks pass through to the game, and game frame time is measured with the stage on and off. |
+| 3 | Bindings and live overlay | Press-to-assign works for throttle, brake, clutch and steering, and the overlay trace and bars follow the real pedals. |
+| 4 | App shell | Config store plus the six designed screens work end to end: first launch, returning launch, presets, edit mode. |
+| 5 | LMU link | `LMU_Data` layout is verified against the header on the owner's install. Gear and speed show. Overlays hide when the driver is not on track. |
+| 6 | Packaging | Installer and start-with-Windows option. |
+
+Unit 0 was done on 2026-12-02: `npm run app` opens the RSO window and the UI shows the version it read from the Rust core. Toolchain: Node.js 26.14, Rust 1.100.1 (MSVC), Visual Studio 2022 Build Tools 17.14 with the C++ workload, Tauri 2.13.
+
+Until unit 5, overlays show whenever a preset is active, and gear and speed are hidden.
+
+## 10. Open items
+
+Decisions for the owner:
+
+- Whether gear and speed stay in Input Telemetry. They are the only parts that need the game.
+
+Not yet verified:
+
+- DirectInput background reads on the owner's Fanatec wheel and pedals, including while LMU holds the wheel for force feedback (unit 1).
+- `LMU_Data` struct layout and where the official header ships (unit 5).
+- Cost of a full-monitor transparent window over Borderless LMU (unit 2).
+- Whether Easy Anti-Cheat has any published stance on external overlays.
+
+Design gaps this plan creates:
+
+- A **Controls** screen for assigning and calibrating pedals and wheel. It does not exist in the Figma file.
+- Monitor setup needs a Home-launched variant without the onboarding stepper.
+- The LMU setup screen should say that Input Telemetry works without it, and that the setting is for gear, speed and future overlays.
+- Home's line "Overlays appear automatically when you are in the car" only becomes true at unit 5.
+
+## 11. Sources
+
+- LMU Pitwall: https://github.com/Swizzjack/lmu-pitwall
+- TinyPedal: https://github.com/TinyPedal/TinyPedal
+- HyperTrace: https://github.com/PoKPoK68/hypertrace
+- kerb crate (legacy rF2 mappings): https://docs.rs/crate/kerb/0.1.1/source/src/lmu/connection.rs
+- DirectInput cooperative levels: https://learn.microsoft.com/en-us/previous-versions/windows/desktop/ee417921(v=vs.85)
+- RawGameController (focus requirement): https://learn.microsoft.com/en-us/uwp/api/windows.gaming.input.rawgamecontroller
+- GameInput focus policy: https://learn.microsoft.com/en-in/gaming/gdk/docs/reference/input/gameinput-v0/enums/gameinputfocuspolicy-v0
+- Fanatec, pedals not detected by the wheel base: https://help.fanatec.com/hc/en-us/articles/30485987692689-Self-Help-Pedals-are-not-detected-by-the-wheel-base
+- Fanatec quick start guide (PC driver and PC mode): https://www.fanatec.com/ww/en/explorer/products/racing-wheels-wheel-bases/gran-turismo-dd-pro/
+- Tauri overlay experience report: https://dev.to/manasightgg/why-i-chose-tauri-v2-for-a-desktop-overlay-in-2026-597h

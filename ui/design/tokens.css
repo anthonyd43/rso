@@ -14,6 +14,10 @@
   --status-success: #2ee06b;
   --status-warning: #ffb020;
 
+  --telemetry-throttle: #2ee06b;
+  --telemetry-brake: #ff3b4e;
+  --telemetry-clutch: #3b9dff;
+
   --space-8: 8px;
   --space-12: 12px;
   --space-16: 16px;

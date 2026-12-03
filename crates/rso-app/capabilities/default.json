@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Permissions for the main app window.",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": ["core:default", "allow-app-info", "allow-stage-state", "allow-set-stage-visible"]
 }

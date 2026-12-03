@@ -295,6 +295,19 @@ What unit 1 settled or added to the design:
 - Devices are listed once, when the backend opens. Noticing a wheel plugged in later is unit 3 work.
 - Not yet run against hardware: the reacquire path after the device is lost.
 
+**Unit 2 was done on 2026-12-03.** The RSO window has a "Stage probe" button that creates or destroys the stage, and `scripts/check-stage.ps1` checks the live window.
+
+- Window checks, scripted, on the owner's 5120x1440 primary monitor: the stage covered the monitor exactly, carried the transparent, topmost, no-activate and layered styles, and was never the foreground window across four on/off cycles.
+- Over LMU in Borderless mode, reported by the owner: the overlay was visible, clicks reached the game including behind the overlay, and the frame rate was the same with the stage on and off. The frame rate was read from the screen, not logged, so no numbers are recorded. The fallback of shrinking the stage to the overlays' bounding box is not needed so far.
+
+What unit 2 settled or added to the design:
+
+- **The stage must be created visible.** The window library shows a window without activating it only while creating it. Creating it hidden and calling `show()` later made the stage the foreground window, which would take keyboard focus from the game. So the stage is built visible at the monitor's position and size, and hiding it means destroying it.
+- "Stage off" is no window at all, not a hidden one.
+- Commands are allowed per window. `build.rs` lists every command, and each window's capability file names the ones it may call. The stage's capability names none, and a call from the stage page is refused.
+- Closing the main window exits the app. The stage has no taskbar button and takes no clicks, so it could not be closed by hand.
+- The Input Telemetry overlay in `ui/overlays/input-telemetry/` is a static approximation with hard-coded values. The real component, matched to the Figma file, is unit 3.
+
 Until unit 5, overlays show whenever a preset is active, and gear and speed are hidden.
 
 ## 10. Open items

@@ -1,0 +1,8 @@
+/* The stage window is transparent. Only overlays paint. This loads after
+   tokens.css, which paints body with --bg-app for the app window. */
+html,
+body,
+#root {
+  background: transparent;
+  overflow: hidden;
+}

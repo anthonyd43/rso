@@ -12,5 +12,12 @@ export default defineConfig({
   build: {
     outDir: "dist",
     emptyOutDir: true,
+    rollupOptions: {
+      // Two pages: the app window and the transparent stage window.
+      input: {
+        app: "ui/index.html",
+        stage: "ui/stage.html",
+      },
+    },
   },
 });

@@ -2480,6 +2480,8 @@ dependencies = [
 name = "rso-app"
 version = "0.1.0"
 dependencies = [
+ "rso-core",
+ "rso-input",
  "serde",
  "serde_json",
  "tauri",
@@ -2489,6 +2491,10 @@ dependencies = [
 [[package]]
 name = "rso-core"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "rso-input"

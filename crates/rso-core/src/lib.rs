@@ -1,13 +1,26 @@
 //! Pure domain types for RSO. No I/O and no Win32 in this crate.
 
+pub mod bindings;
+pub mod capture;
+pub mod config;
 pub mod input;
 
+use serde::Serialize;
+
+pub use bindings::{
+    resolve, Assignment, AxisRef, Control, ControlBindings, InputSample, Pedal, PedalBinding,
+    RangeError, SteeringBinding, DEFAULT_STEERING_RANGE_DEG, MAX_STEERING_RANGE_DEG,
+    MIN_STEERING_RANGE_DEG,
+};
+pub use capture::{step, Capture, CaptureOutcome, CaptureStatus, CAPTURE_TIMEOUT};
+pub use config::{Config, ConfigError, CONFIG_VERSION};
 pub use input::{
-    Axis, AxisInfo, AxisValue, DeviceId, DeviceInfo, DeviceSnapshot, RawSnapshot, Reading,
+    data_for, Axis, AxisInfo, AxisValue, Data, DeviceId, DeviceInfo, DeviceSnapshot, RawSnapshot,
+    Reading,
 };
 
 /// A pedal position from 0.0 (released) to 1.0 (fully pressed).
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Serialize)]
 pub struct Unit(f32);
 
 impl Unit {
@@ -29,7 +42,7 @@ impl Unit {
 }
 
 /// A steering position from -1.0 (full left) to 1.0 (full right).
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Serialize)]
 pub struct Steer(f32);
 
 impl Steer {

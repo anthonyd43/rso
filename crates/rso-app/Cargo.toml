@@ -7,6 +7,8 @@ edition.workspace = true
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+rso-core = { path = "../rso-core" }
+rso-input = { path = "../rso-input" }
 serde = { version = "1", features = ["derive"] }
 tauri = { version = "2", features = [] }
 

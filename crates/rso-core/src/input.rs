@@ -1,9 +1,12 @@
 //! Raw game-controller readings, before any binding turns them into pedals or steering.
 
+use serde::{Deserialize, Serialize};
+
 use crate::Unit;
 
 /// One of the eight axis slots DirectInput reports for a game controller.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Axis {
     X,
     Y,
@@ -42,7 +45,7 @@ impl Axis {
 }
 
 /// DirectInput instance GUID, as text.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct DeviceId(String);
 
 impl DeviceId {
@@ -56,7 +59,7 @@ impl DeviceId {
 }
 
 /// An axis a device has, with its name and range as the device reports them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AxisInfo {
     pub axis: Axis,
     pub name: String,
@@ -65,6 +68,17 @@ pub struct AxisInfo {
 }
 
 impl AxisInfo {
+    /// The distance from one end of the range to the other.
+    pub fn span(&self) -> f64 {
+        f64::from(self.max) - f64::from(self.min)
+    }
+
+    /// Where the axis sits before its device has sent a report: the middle of its range, rounded down.
+    pub fn midpoint(&self) -> i32 {
+        let half = (i64::from(self.max) - i64::from(self.min)) / 2;
+        (i64::from(self.min) + half) as i32
+    }
+
     /// Maps `raw` into 0..=1 over `min..max`. A device with `min == max` maps everything to 0.
     pub fn fraction(&self, raw: i32) -> Unit {
         if self.max == self.min {
@@ -75,12 +89,18 @@ impl AxisInfo {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DeviceInfo {
     pub id: DeviceId,
     pub name: String,
     /// Only the axes the device has.
     pub axes: Vec<AxisInfo>,
+}
+
+impl DeviceInfo {
+    pub fn axis(&self, axis: Axis) -> Option<&AxisInfo> {
+        self.axes.iter().find(|a| a.axis == axis)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +125,43 @@ pub struct DeviceSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RawSnapshot {
     pub devices: Vec<DeviceSnapshot>,
+}
+
+/// What a snapshot says about one device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Data<'a> {
+    /// The snapshot has no entry for the device.
+    Missing,
+    /// The read failed.
+    Unavailable(&'a str),
+    /// The device has not sent its first report: every axis sits at the middle of its own range.
+    /// Those values are a placeholder, not data.
+    NoData,
+    Live(&'a [AxisValue]),
+}
+
+/// The one place that decides whether a device's readings are data. Bindings, assignment and the
+/// device list all go through it.
+///
+/// Limit: a device whose axes all really are at their midpoints reads as `NoData`. That is
+/// indistinguishable from a silent device until something moves.
+pub fn data_for<'a>(device: &DeviceInfo, raw: &'a RawSnapshot) -> Data<'a> {
+    let Some(snapshot) = raw.devices.iter().find(|s| s.device == device.id) else {
+        return Data::Missing;
+    };
+    match &snapshot.reading {
+        Reading::Unavailable { detail } => Data::Unavailable(detail),
+        Reading::Live(values) => {
+            let all_at_midpoint = values
+                .iter()
+                .all(|v| device.axis(v.axis).is_some_and(|a| a.midpoint() == v.raw));
+            if all_at_midpoint {
+                Data::NoData
+            } else {
+                Data::Live(values)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -152,6 +209,87 @@ mod tests {
     fn fraction_survives_the_widest_possible_range() {
         let a = info(i32::MIN, i32::MAX);
         assert!((a.fraction(0).get() - 0.5).abs() < 1e-3);
+    }
+
+    fn device(id: &str, axes: &[(Axis, i32, i32)]) -> DeviceInfo {
+        DeviceInfo {
+            id: DeviceId::new(id.into()),
+            name: "Wheel".into(),
+            axes: axes
+                .iter()
+                .map(|&(axis, min, max)| AxisInfo {
+                    axis,
+                    name: axis.label().into(),
+                    min,
+                    max,
+                })
+                .collect(),
+        }
+    }
+
+    fn snapshot(id: &str, reading: Reading) -> RawSnapshot {
+        RawSnapshot {
+            devices: vec![DeviceSnapshot {
+                device: DeviceId::new(id.into()),
+                reading,
+            }],
+        }
+    }
+
+    fn live(values: &[(Axis, i32)]) -> Reading {
+        Reading::Live(
+            values
+                .iter()
+                .map(|&(axis, raw)| AxisValue { axis, raw })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn midpoint_of_the_directinput_range_is_32767() {
+        assert_eq!(info(0, 65535).midpoint(), 32767);
+    }
+
+    #[test]
+    fn midpoint_of_a_signed_range_is_zero() {
+        assert_eq!(info(-1000, 1000).midpoint(), 0);
+        assert_eq!(info(i32::MIN, i32::MAX).midpoint(), -1);
+    }
+
+    #[test]
+    fn every_axis_at_its_midpoint_is_no_data() {
+        let d = device("A", &[(Axis::X, 0, 65535), (Axis::Y, 0, 65535)]);
+        let raw = snapshot("A", live(&[(Axis::X, 32767), (Axis::Y, 32767)]));
+        assert_eq!(data_for(&d, &raw), Data::NoData);
+    }
+
+    #[test]
+    fn midpoint_is_judged_against_each_axis_own_range() {
+        let d = device("A", &[(Axis::X, 0, 65535), (Axis::Y, -100, 100)]);
+        let placeholder = snapshot("A", live(&[(Axis::X, 32767), (Axis::Y, 0)]));
+        assert_eq!(data_for(&d, &placeholder), Data::NoData);
+        let moved = snapshot("A", live(&[(Axis::X, 32767), (Axis::Y, 32767)]));
+        assert!(matches!(data_for(&d, &moved), Data::Live(_)));
+    }
+
+    #[test]
+    fn one_axis_off_the_midpoint_makes_the_reading_data() {
+        let d = device("A", &[(Axis::X, 0, 65535), (Axis::Y, 0, 65535)]);
+        let raw = snapshot("A", live(&[(Axis::X, 32767), (Axis::Y, 65535)]));
+        assert!(matches!(data_for(&d, &raw), Data::Live(_)));
+    }
+
+    #[test]
+    fn a_failed_read_is_unavailable_and_a_missing_entry_is_missing() {
+        let d = device("A", &[(Axis::X, 0, 65535)]);
+        let failed = snapshot(
+            "A",
+            Reading::Unavailable {
+                detail: "unplugged".into(),
+            },
+        );
+        assert_eq!(data_for(&d, &failed), Data::Unavailable("unplugged"));
+        assert_eq!(data_for(&d, &RawSnapshot::default()), Data::Missing);
     }
 
     #[test]

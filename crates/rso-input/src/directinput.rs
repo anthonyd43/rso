@@ -37,8 +37,8 @@ type State = [i32; 8];
 pub struct DirectInputBackend {
     // Field order is drop order: devices, then DirectInput, then the window they were bound to.
     devices: Vec<OpenDevice>,
-    _direct_input: IDirectInput8W,
-    _window: HiddenWindow,
+    direct_input: IDirectInput8W,
+    window: HiddenWindow,
 }
 
 struct OpenDevice {
@@ -72,8 +72,8 @@ impl DirectInputBackend {
             .collect();
         Ok(DirectInputBackend {
             devices,
-            _direct_input: direct_input,
-            _window: window,
+            direct_input,
+            window,
         })
     }
 }
@@ -96,6 +96,43 @@ impl InputBackend for DirectInputBackend {
                 .collect(),
         }
     }
+
+    /// Enumerates again. Devices that are still attached keep their open handle, new ones are
+    /// opened and removed ones are released. A failed enumeration reports no change.
+    fn refresh(&mut self) -> bool {
+        let Ok(instances) = enumerate_game_controllers(&self.direct_input) else {
+            return false;
+        };
+        let present: Vec<String> = instances
+            .iter()
+            .map(|instance| guid_text(&instance.guidInstance))
+            .collect();
+        let current: Vec<&str> = self.devices.iter().map(|d| d.info.id.as_str()).collect();
+        if !device_sets_differ(&current, &present) {
+            return false;
+        }
+        let mut previous = std::mem::take(&mut self.devices);
+        self.devices = instances
+            .iter()
+            .zip(&present)
+            .map(
+                |(instance, id)| match previous.iter().position(|d| d.info.id.as_str() == id) {
+                    Some(at) => previous.swap_remove(at),
+                    None => open_device(&self.direct_input, instance, self.window.hwnd),
+                },
+            )
+            .collect();
+        true
+    }
+}
+
+/// Whether two lists of device ids hold different devices, ignoring order.
+fn device_sets_differ(current: &[&str], present: &[String]) -> bool {
+    let mut a: Vec<&str> = current.to_vec();
+    let mut b: Vec<&str> = present.iter().map(String::as_str).collect();
+    a.sort_unstable();
+    b.sort_unstable();
+    a != b
 }
 
 impl OpenDevice {
@@ -437,6 +474,26 @@ mod tests {
     fn guid_text_is_the_registry_form_without_braces() {
         let g = GUID::from_u128(0xa36d02e0_c9f3_11cf_bfc7_444553540000);
         assert_eq!(guid_text(&g), "A36D02E0-C9F3-11CF-BFC7-444553540000");
+    }
+
+    #[test]
+    fn the_same_devices_in_another_order_are_not_a_change() {
+        let present = vec!["B".to_string(), "A".to_string()];
+        assert!(!device_sets_differ(&["A", "B"], &present));
+    }
+
+    #[test]
+    fn a_device_added_or_removed_is_a_change() {
+        let one = vec!["A".to_string()];
+        assert!(device_sets_differ(&[], &one));
+        assert!(device_sets_differ(&["A"], &[]));
+        assert!(device_sets_differ(&["A"], &["B".to_string()]));
+    }
+
+    #[test]
+    fn two_controllers_sharing_a_name_are_still_told_apart_by_id() {
+        let present = vec!["X-8001".to_string(), "X-8002".to_string()];
+        assert!(device_sets_differ(&["X-8001"], &present));
     }
 
     #[test]

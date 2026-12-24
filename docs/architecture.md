@@ -87,7 +87,7 @@ rso/
 As built in unit 0:
 
 - `rso-lmu` does not exist yet. It arrives with unit 5.
-- `rso-app` does not depend on `rso-core` or `rso-input` yet, because nothing in it uses them. Both dependencies arrive in unit 3.
+- `ui/shared/` (added in unit 3) holds what both the app window and the stage use: the controls types and guards, and the live input hooks.
 - The npm package sits at the repo root, not inside `ui/`, so `npm run app` works from the root and the Tauri CLI finds `crates/rso-app/tauri.conf.json` on its own.
 - The app identifier is `app.rso.desktop`. Change it before the first public installer if a real domain exists by then; it decides where Windows stores the app's data.
 - The app icon in `crates/rso-app/icons/` is a placeholder generated from `crates/rso-app/app-icon.png`, not from the Figma file.
@@ -103,12 +103,14 @@ pub struct Unit(f32);
 /// -1.0 (full left) ..= 1.0 (full right), clamped at construction.
 pub struct Steer(f32);
 
+/// None means "no value": the control is unbound, its device is unavailable,
+/// or the device has sent nothing yet.
 pub struct InputSample {
     pub at_micros: u64,
-    pub throttle: Unit,
-    pub brake: Unit,
-    pub clutch: Unit,
-    pub steering: Steer,
+    pub throttle: Option<Unit>,
+    pub brake: Option<Unit>,
+    pub clutch: Option<Unit>,
+    pub steering: Option<Steer>,
 }
 
 pub struct DeviceId(String);            // DirectInput instance GUID
@@ -125,21 +127,32 @@ pub enum Reading { Live(Vec<AxisValue>), Unavailable { detail: String } }
 pub struct DeviceSnapshot { pub device: DeviceId, pub reading: Reading }
 pub struct RawSnapshot { pub devices: Vec<DeviceSnapshot> }
 
-pub struct AxisBinding {
-    pub source: AxisRef,
-    pub raw_min: i32,
-    pub raw_max: i32,
-    pub invert: bool,
-    pub deadzone: Unit,
-}
+/// What a device's reading means. The placeholder rule lives here and nowhere else:
+/// every axis at the midpoint of its own range means the device has sent nothing yet.
+pub enum Data<'a> { Missing, Unavailable(&'a str), NoData, Live(&'a [AxisValue]) }
+pub fn data_for<'a>(device: &DeviceInfo, raw: &'a RawSnapshot) -> Data<'a>;
+
+/// The two ends give the direction, so there is no invert flag. No deadzone yet.
+pub struct PedalBinding { pub source: AxisRef, pub released: i32, pub pressed: i32 }
+pub struct SteeringBinding { pub source: AxisRef, pub full_left: i32, pub full_right: i32 }
 pub enum Control { Throttle, Brake, Clutch, Steering }
+pub enum Pedal { Throttle, Brake, Clutch }
 pub struct ControlBindings {
-    pub throttle: Option<AxisBinding>,
-    pub brake: Option<AxisBinding>,
-    pub clutch: Option<AxisBinding>,
-    pub steering: Option<AxisBinding>,
-    pub steering_range_deg: u16,
+    pub throttle: Option<PedalBinding>,
+    pub brake: Option<PedalBinding>,
+    pub clutch: Option<PedalBinding>,
+    pub steering: Option<SteeringBinding>,
+    pub steering_range_deg: u16,          // lock to lock, 90..=3600, default 900
 }
+pub enum Assignment { Pedal(Pedal, PedalBinding), Steering(SteeringBinding) }
+
+/// Press-to-assign, stepped once per snapshot. No clock: the caller times it out.
+pub enum Capture {
+    Idle,
+    Waiting { control: Control, baseline: Option<RawSnapshot> },
+    Tracking { pedal: Pedal, source: AxisRef, released: i32, extreme: i32 },
+}
+pub enum CaptureOutcome { Pending, Bound(Assignment) }
 
 pub enum GameId { Lmu }
 pub enum GameLink { NotRunning, WaitingForData, Connected { on_track: bool } }
@@ -180,13 +193,14 @@ Key signatures:
 
 ```rust
 // rso-core: pure
-pub fn resolve(bindings: &ControlBindings, raw: &RawSnapshot) -> InputSample;
-pub fn detect_moved_axis(before: &RawSnapshot, after: &RawSnapshot) -> Option<AxisRef>;
+pub fn resolve(bindings: &ControlBindings, devices: &[DeviceInfo], raw: &RawSnapshot, at_micros: u64) -> InputSample;
+pub fn step(capture: Capture, devices: &[DeviceInfo], raw: &RawSnapshot) -> (Capture, CaptureOutcome);
 
 // rso-input
 pub trait InputBackend {
     fn devices(&self) -> Vec<DeviceInfo>;
     fn poll(&mut self) -> RawSnapshot;
+    fn refresh(&mut self) -> bool;       // re-enumerate; true when the set of devices changed
 }
 
 // rso-lmu
@@ -206,6 +220,7 @@ Intents (UI to core):
 select_game(game)            dismiss_setup(game)
 set_main_monitor(id)         identify_monitors()
 start_axis_capture(control)  cancel_axis_capture()
+clear_binding(control)       set_steering_range(degrees)
 save_preset(preset)          delete_preset(id)        set_active_preset(id | null)
 open_overlay(kind)           close_overlay(kind)
 enter_edit_mode()            exit_edit_mode()         set_placement(kind, placement)
@@ -216,12 +231,16 @@ Streams (core to UI):
 ```
 config    full Config snapshot, sent on every change
 monitors  Monitor[], sent on change
-devices   DeviceInfo[], sent on change
+controls  devices, bindings, capture state and config health, with a revision number, sent on change
 inputs    InputSample[] batch, about 60 times a second
 game      { link: GameLink, car: CarState | null }, on change
 ```
 
-The TypeScript types for both lists are generated from the Rust types, so the two sides cannot drift.
+The TypeScript types for both lists are meant to be generated from the Rust types, so the two sides cannot drift. As of unit 3 they are still hand-written with type guards in `ui/shared/controls.ts`. Generate them in unit 4, when the list grows.
+
+Each window may call only the commands its capability file names. The stage window may call one read-only query, `controls_state`, and listen to events. It can send no intent.
+
+Two environment variables exist for testing. `RSO_SIMULATED_INPUT` swaps DirectInput for a scripted in-process device. `RSO_CONFIG_DIR` moves the config file, so a test never touches the real one.
 
 ## 7. Who owns what
 
@@ -282,17 +301,17 @@ Both ran at 100 samples per second. So background reads work while LMU has focus
 What the runs showed:
 
 - The base appears as two controllers, both named "FANATEC Wheel". Only the first one moves. Its id ends `-8001-444553540000`; the second ends `-8002-...` and never changed. Tell them apart by id, never by name.
-- Axes on the live controller, all with range 0..65535: X is the wheel, Y is the accelerator, Rz is the brake, Slider1 is the clutch, Slider0 is "Combined Pedals". Rx and Ry never moved.
+- Axes on the live controller, all with range 0..65535, by the names the driver gives them: X is the wheel, Y is the accelerator, Rz is the brake, Slider1 is "Clutch", Slider0 is "Combined Pedals". Rx and Ry never moved. The names are not reliable: in unit 3 the clutch pedal turned out to move Slider0, not Slider1 (see below).
 - The pedals are plugged into the base, so they are axes on the wheel's controller, not a separate device.
 - Every axis reads 32767, the midpoint, until the base sends its first report, and it sends none while nothing moves. A two-second hands-off run read 32767 on every axis. Unit 3 must treat a controller as "no data yet" until a reading differs from that, or the overlay would show half throttle and half brake at startup.
-- Released pedals seem to read 65535 and pressed ones 0 (inferred from the last line of the live view, not confirmed). `AxisBinding.invert` and press-to-assign cover either direction.
+- Released pedals read 65535 and pressed ones 0. Unit 1 inferred this; the bindings captured in unit 3 confirmed it. Press-to-assign learns the direction, so either works.
 
 What unit 1 settled or added to the design:
 
 - The backend owns a hidden top-level window, because DirectInput needs one for its cooperative level. It answers that window's messages on every `poll`, so the thread that owns the backend must keep polling.
 - The backend holds COM pointers and a window tied to its thread. Create it and poll it on one thread.
-- It reads each axis's range from the device and never sets one. Calibration lives in `AxisBinding`.
-- Devices are listed once, when the backend opens. Noticing a wheel plugged in later is unit 3 work.
+- It reads each axis's range from the device and never sets one. Calibration lives in the bindings.
+- Since unit 3 the backend re-enumerates on `refresh`, which the input thread calls every second. Seen working on the base on 2026-12-24: RSO started with the base off and listed no controllers, and both appeared once the base was powered on, with no restart.
 - Not yet run against hardware: the reacquire path after the device is lost.
 
 **Unit 2 was done on 2026-12-03.** The RSO window has a "Stage probe" button that creates or destroys the stage, and `scripts/check-stage.ps1` checks the live window.
@@ -306,7 +325,31 @@ What unit 2 settled or added to the design:
 - "Stage off" is no window at all, not a hidden one.
 - Commands are allowed per window. `build.rs` lists every command, and each window's capability file names the ones it may call. The stage's capability names none, and a call from the stage page is refused.
 - Closing the main window exits the app. The stage has no taskbar button and takes no clicks, so it could not be closed by hand.
-- The Input Telemetry overlay in `ui/overlays/input-telemetry/` is a static approximation with hard-coded values. The real component, matched to the Figma file, is unit 3.
+- The Input Telemetry overlay in `ui/overlays/input-telemetry/` was a static approximation in unit 2. Unit 3 made it live. Its styling is still not matched to the Figma file.
+
+Unit 3 is built and passes on simulated input. On 2026-12-03 a script drove the real app through its UI on the simulated device: it assigned all four controls with the Assign buttons, watched each overlay value move through its range while the others stayed put, cleared one binding and saw "--", and found the bindings restored from disk after a restart.
+
+**Unit 3 ran on the Fanatec base on 2026-12-24.** The owner assigned all four controls with the Assign buttons, and the running app and its `config.json` were read afterwards:
+
+- All four bound to the live controller, the one whose id ends `-8001-444553540000`. The second controller stayed at "no data".
+- Throttle is Y, brake is Rz, steering is X. Each pedal saved `released: 65535, pressed: 0`; steering saved `fullLeft: 0, fullRight: 65535`.
+- **Clutch bound to Slider0, which the driver names "Combined Pedals", not to Slider1, which it names "Clutch".** Press-to-assign picks the axis that moved, so this is what the pedal press moved. The owner then pressed only the throttle and the Clutch row stayed at 0%, so Slider0 is not a mix of the other pedals on this base. Never bind by axis name.
+- The bindings survived a restart on the default config path: RSO was closed and started again, and it loaded the same four from disk with no save error.
+- The Controls panel showed both controllers with the same shortened id, because it kept only the last group. It now keeps the last two (`…8001-444553540000`).
+
+Still open: the owner's own view of the overlay following the pedals with the stage on, and frame rate in LMU with the overlay live.
+
+What unit 3 settled or added to the design:
+
+- **Who owns what.** The config store in `rso-app` is the single owner of `Config`, currently `{ version, bindings }`, saved through a temp file and a rename. The input thread owns the backend and the capture state. Capture intents reach the thread by channel. `clear_binding` and `set_steering_range` go straight to the store, and the thread notices through the store's revision number.
+- **Input thread pace.** It polls every 8 ms, about 125 samples a second, and sends about 60 batches a second.
+- **Assignment baseline.** The baseline is each device's first real reading after Assign is clicked, never the placeholder. So a pedal already held down when Assign is clicked gives a wrong baseline.
+- **Thresholds.** A pedal axis is picked after a quarter of its range. The wheel is picked after 5%, because its axis spans the whole rotation.
+- **One axis, one control.** Assigning an axis that another control uses clears the other control, and the UI says so.
+- **Bad config files** are kept as `config.json.bad-<seconds>` and RSO starts with defaults.
+- **Simulated device.** One second of placeholder readings, then a 20-second cycle of five 4-second segments. Each is quiet for 2 seconds, then moves one axis: throttle, brake, clutch, wheel left, wheel right.
+- **Known limit.** A device whose axes all truly sit at their midpoints reads as "no data" until something moves.
+- **Design gap still open.** The Controls panel is provisional. It has no Figma screen yet.
 
 Until unit 5, overlays show whenever a preset is active, and gear and speed are hidden.
 

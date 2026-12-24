@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { ControlsPanel } from "./ControlsPanel";
 import { type AppInfo, fetchAppInfo, fetchStageStatus, setStageVisible, type StageStatus } from "./core";
 
 type CoreLink =
@@ -150,7 +151,10 @@ export function App() {
   return (
     <main
       style={{
-        height: "100%",
+        // Grows with its content, so the window scrolls when the controls panel does not fit.
+        minHeight: "100%",
+        boxSizing: "border-box",
+        padding: "var(--space-24) 0",
         display: "flex",
         flexDirection: "column",
         alignItems: "center",
@@ -176,6 +180,7 @@ export function App() {
         {describe(link)}
       </span>
       <StageProbe />
+      <ControlsPanel />
     </main>
   );
 }
